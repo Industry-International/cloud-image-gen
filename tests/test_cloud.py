@@ -34,6 +34,30 @@ class ProviderStub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        self.server.calls.append((self.path, self.headers, None))
+        status = 200
+        if self.headers.get("Authorization") == "Bearer invalid":
+            status, reply = 401, {"error": KEY}
+        elif self.headers.get("x-goog-api-key"):
+            if "pageToken=" in self.path:
+                reply = {"models": [{"name": "models/second-image"}]}
+            else:
+                reply = {"models": [{"name": "models/first-image"},
+                                    {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}],
+                         "nextPageToken": "second+page"}
+        elif self.path == "/router/models":
+            reply = {"data": [{"id": "llm", "architecture": {"output_modalities": ["text"]}},
+                              {"id": "vendor/art", "architecture": {"output_modalities": ["image"]}}]}
+        elif self.path == "/v1/models":
+            reply = {"data": [{"id": "custom"}, {"id": "gpt-image-1"}, {"id": "custom"}]}
+        else:
+            status, reply = 404, {}
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(reply).encode())
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, self.headers, body))
@@ -122,6 +146,63 @@ class TestIM(unittest.TestCase):
         self.assertNotIn(KEY, str(error.exception))
         self.assertEqual(len(self.server.calls), 1)
         self.assertFalse(settings.OUTPUT.exists())
+
+    def test_catalog_auth_paging_and_filter(self):
+        self.assertEqual(cloud.list_models(self.profile), ["gpt-image-1", "custom"])
+        self.assertEqual(self.server.calls[-1][1]["Authorization"], "Bearer " + KEY)
+        router = Profile("openrouter", self.url.removesuffix("v1") + "router", "x", KEY)
+        self.assertEqual(cloud.list_models(router), ["vendor/art"])
+        gemini = Profile("gemini", self.url, "x", KEY)
+        self.assertEqual(cloud.list_models(gemini), ["first-image", "second-image"])
+        path, headers, _ = self.server.calls[-1]
+        self.assertIn("pageToken=second%2Bpage", path)
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(headers["x-goog-api-key"], KEY)
+        self.assertTrue(all(body is None and KEY not in url for url, _, body in self.server.calls))
+        with self.assertRaisesRegex(ImageError, "401") as error:
+            cloud.list_models(Profile("openai", self.url, "x", "invalid"))
+        self.assertNotIn(KEY, str(error.exception))
+        self.assertEqual(settings.current(), self.profile)
+
+    def test_picker_before_save_and_after_provider_change(self):
+        import tkinter as tk
+        import time
+        from desktop import Studio
+        from im import mcp_config
+
+        settings.forget("openai")
+        root = tk.Tk()
+        root.withdraw()
+        app = Studio(root, mcp_config())
+        self.addCleanup(app.close)
+
+        def finish_lookup():
+            limit = time.monotonic() + 5
+            while app.fetch_button.instate(["disabled"]) and time.monotonic() < limit:
+                root.update()
+                time.sleep(0.01)
+            self.assertFalse(app.fetch_button.instate(["disabled"]))
+
+        app.url.set(self.url)
+        app.key.set(KEY)
+        app.model.set("")
+        app.fetch_button.invoke()
+        finish_lookup()
+        self.assertFalse(settings.status()["configured"])
+        self.assertEqual(app.model_box["values"], ("gpt-image-1", "custom"))
+        app.model.set("ImAgE")
+        self.assertEqual(app.model_box["values"], ("gpt-image-1",))
+        app.model_box.current(0)
+        app.save()
+        self.assertEqual(settings.current().model, "gpt-image-1")
+        self.assertEqual(app.key.get(), "")
+        app.fetch_button.invoke()
+        app.vendor.current(1)
+        app.load_form()
+        finish_lookup()
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertFalse(app.model_box["values"])
+        self.assertEqual(app.model.get(), settings.PROVIDERS["gemini"].model)
 
     def test_image_download(self):
         for url in ("file:///C:/bad", "https://127.0.0.1/a", "http://example.org/"):

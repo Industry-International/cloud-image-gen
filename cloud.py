@@ -21,6 +21,12 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 MAX_IMAGE = 32 * 1024 * 1024
 
 
+def _headers(p):
+    if p.provider == "gemini":
+        return {"x-goog-api-key": p.key}
+    return {"Authorization": "Bearer " + p.key}
+
+
 def request_for(p: Profile, prompt: str, size: str):
     if p.provider == "gemini":
         model = quote(p.model.removeprefix("models/"), safe="")
@@ -29,8 +35,8 @@ def request_for(p: Profile, prompt: str, size: str):
         if size != "auto":
             config["imageConfig"] = {"aspectRatio": size}
         payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": config}
-        return url, {"x-goog-api-key": p.key}, payload
-    headers = {"Authorization": "Bearer " + p.key}
+        return url, _headers(p), payload
+    headers = _headers(p)
     if p.provider == "openrouter":
         payload = {"model": p.model, "messages": [{"role": "user", "content": prompt}],
                    "modalities": ["image", "text"]}
@@ -43,13 +49,79 @@ def request_for(p: Profile, prompt: str, size: str):
     return p.url + "/images/generations", headers, payload
 
 
-def _read(response, limit):
+def _read(response, limit, too_large="云端响应过大，请选择较小的尺寸。"):
     buf = bytearray()
     for chunk in response.iter_bytes(65536):
         buf.extend(chunk)
         if len(buf) > limit:
-            raise ImageError("云端响应过大，请选择较小的尺寸。")
+            raise ImageError(too_large)
     return bytes(buf)
+
+
+def _model_ids(items, provider):
+    for item in items:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict):
+            continue
+        model = item.get("id") or item.get("name")
+        if not isinstance(model, str):
+            continue
+        if provider == "gemini":
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue
+            model = model.removeprefix("models/")
+        if not settings.valid_model_id(model):
+            continue
+        arch = item.get("architecture")
+        outputs = (arch if isinstance(arch, dict) else item).get("output_modalities")
+        if isinstance(outputs, list) and outputs and "image" not in outputs:
+            continue
+        # Many compatible endpoints list IDs without capability metadata.
+        likely = any(word in model.lower() for word in
+                     ("image", "dall-e", "flux", "seedream", "diffusion", "recraft", "banana", "imagen"))
+        yield model, bool(outputs) or likely
+
+
+def list_models(p: Profile) -> list[str]:
+    """Fetch the catalog only. Do not change the active profile or generate an image."""
+    p.validate()
+    found = {}
+    gemini = p.provider == "gemini"
+    params = {"pageSize": 100} if gemini else {}
+    seen = set()
+    try:
+        with httpx.Client(timeout=min(p.timeout, 15), follow_redirects=False) as client:
+            while True:
+                with client.stream("GET", p.url + "/models", headers=_headers(p), params=params) as r:
+                    if r.status_code != 200:
+                        reason = {401: "请检查 API Key", 403: "请检查模型列表权限",
+                                  404: "检查基础地址，或手填模型 ID", 429: "请求过于频繁，请稍后再试"}
+                        hint = reason.get(r.status_code, "可手填模型 ID")
+                        raise ImageError(f"获取失败（HTTP {r.status_code}），{hint}。")
+                    doc = json.loads(_read(r, 12 * 1024 * 1024, "模型列表过大，请手填模型 ID。"))
+                items = doc.get("models" if gemini else "data") if isinstance(doc, dict) else doc
+                if not isinstance(items, list):
+                    raise ImageError("服务商返回的列表格式不匹配，请检查接口类型。")
+                for model, likely in _model_ids(items, p.provider):
+                    found[model] = likely or found.get(model, False)
+                token = doc.get("nextPageToken") if gemini and isinstance(doc, dict) else None
+                if not token:
+                    break
+                if not isinstance(token, str) or token in seen or len(seen) >= 20:
+                    raise ImageError("模型列表分页异常，请稍后再试或手填模型 ID。")
+                seen.add(token)
+                params["pageToken"] = token
+    except httpx.TimeoutException:
+        raise ImageError("获取列表超时，请检查网络或手填模型 ID。") from None
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise ImageError("连接失败，请检查网络和基础地址。") from None
+    except ValueError:
+        raise ImageError("模型列表不是有效的 JSON，请检查基础地址。") from None
+    if not found:
+        raise ImageError("未找到可选模型，仍可手填模型 ID。")
+    return sorted(found, key=lambda name: (not found[name], name.casefold()))
 
 
 def _download(url, timeout):

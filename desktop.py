@@ -9,7 +9,7 @@ from tkinter import messagebox, ttk
 from PIL import Image, ImageTk
 
 import settings
-from cloud import generate
+from cloud import generate, list_models
 from settings import ImageError, PROVIDERS, Profile
 
 WHITE = "#ffffff"
@@ -23,7 +23,7 @@ FONT = "Microsoft YaHei UI"
 class Studio:
     def __init__(self, root, mcp):
         self.root = root
-        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.pool = ThreadPoolExecutor(max_workers=2)
         self.busy = False
         self.latest = None
         root.title("IM  ·  云端生图")
@@ -69,27 +69,94 @@ class Studio:
         self.size = ttk.Combobox(f)
         self.timeout = tk.StringVar()
         self.key_note = ttk.Label(f, style="Muted.TLabel")
+        line = ttk.Frame(f)
+        self.fetch_button = ttk.Button(line, text="获取模型", command=self.fetch_models)
+        self.fetch_button.pack(side="right", padx=(8, 0))
+        self.model_box = ttk.Combobox(line, textvariable=self.model, height=12)
+        self.model_box.pack(side="left", fill="x", expand=True)
+        self.model_note = ttk.Label(f, style="Muted.TLabel")
+        self.catalog = []
+        self.revision = 0
+        self.url.trace_add("write", self.reset_models)
+        self.key.trace_add("write", self.reset_models)
+        self.model.trace_add("write", self.filter_models)
         for i, (label, widget) in enumerate([
             ("接口类型", self.vendor),
             ("基础地址", ttk.Entry(f, textvariable=self.url, width=49)),
-            ("模型 ID", ttk.Entry(f, textvariable=self.model)),
             ("API Key", ttk.Entry(f, textvariable=self.key, show="●", exportselection=False)),
             ("", self.key_note),
+            ("模型 ID", line),
+            ("", self.model_note),
             ("默认尺寸 / 比例", self.size),
             ("超时（秒）", ttk.Entry(f, textvariable=self.timeout)),
         ]):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", padx=(0, 20))
-            widget.grid(row=i, column=1, sticky="ew", pady=5)
+            widget.grid(row=i, column=1, sticky="ew", pady=5 if label else (0, 3))
         ttk.Label(f, style="Muted.TLabel", text="基础地址填到版本号，例如 https://api.openai.com/v1。密钥按 Windows 账户加密保存。").grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=(11, 18))
+            row=8, column=0, columnspan=2, sticky="w", pady=(11, 18))
         actions = ttk.Frame(f)
-        actions.grid(row=8, column=0, columnspan=2, sticky="ew")
+        actions.grid(row=9, column=0, columnspan=2, sticky="ew")
         ttk.Button(actions, text="清除此配置", command=self.forget).pack(side="left")
         ttk.Button(actions, text="保存并启用", style="Main.TButton", command=self.save).pack(side="right")
 
     @property
     def provider(self):
         return list(PROVIDERS)[self.vendor.current()]
+
+    def reset_models(self, *_):
+        self.revision += 1
+        self.catalog = []
+        self.model_box.configure(values=())
+        self.model_note["text"] = "填写密钥后获取列表，或直接输入模型 ID。"
+
+    def filter_models(self, *_):
+        if not self.catalog:
+            return
+        query = self.model.get().strip().casefold()
+        if self.model.get() in self.catalog:
+            query = ""
+        matches = [m for m in self.catalog if query in m.casefold()]
+        self.model_box.configure(values=matches)
+        self.model_note["text"] = (f"匹配 {len(matches)} 项，按 ↓ 选择，清空可查看全部。"
+                                   if matches else "没有匹配项，可手填模型 ID 或清空重新选择。")
+
+    def fetch_models(self):
+        try:
+            # Discovery needs only the connection, even if the model field is blank.
+            p = Profile(self.provider, self.url.get(), PROVIDERS[self.provider].model,
+                        self.key.get().strip(), timeout=int(self.timeout.get()))
+            p = settings.resolve_profile(p, self.saved)
+        except ValueError:
+            self.model_note["text"] = "超时请填整数秒数。"
+            return
+        except ImageError as e:
+            self.model_note["text"] = str(e)
+            return
+        self.fetch_button.configure(text="获取中…", state="disabled")
+        self.model_note["text"] = "正在查询服务商的模型列表…"
+        task = self.pool.submit(list_models, p)
+        self.root.after(100, self.show_models, task, self.revision)
+
+    def show_models(self, task, revision):
+        if not task.done():
+            self.root.after(100, self.show_models, task, revision)
+            return
+        self.fetch_button.configure(text="获取模型", state="normal")
+        if revision != self.revision:
+            return
+        try:
+            self.catalog = task.result()
+        except ImageError as e:
+            self.model_note["text"] = str(e)
+            return
+        except Exception:
+            self.model_note["text"] = "读取模型列表失败，可手填模型 ID。"
+            return
+        self.model_box.configure(values=self.catalog)
+        self.model_note["text"] = f"已获取 {len(self.catalog)} 项。点下拉箭头选择，或输入关键词筛选。"
+        if self.tabs.select() == str(self.config_tab):
+            self.model_box.focus_set()
+            self.model_box.selection_range(0, "end")
 
     def load_form(self):
         name = self.provider

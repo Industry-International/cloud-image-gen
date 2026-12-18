@@ -5,7 +5,7 @@ description: 使用本机 IM 工具调用已配置的云端生图 API。用于�
 
 # IM 云端生图
 
-优先调用 MCP 服务 `im-cloud` 的 `image_status`，只读取本机配置。若 `configured` 为 false，请用户双击 `E:\MOD\IM\start.cmd`，在「服务设置」里填写并保存。密钥只在本地窗口输入。
+优先调用 MCP 服务 `im-cloud` 的 `image_status`，只读取本机配置。若 `configured` 为 false，请用户双击 `E:\MOD\IM\start.pyw`，在「服务设置」里填写地址和密钥，点「获取模型」选择后保存。密钥只在本地窗口输入。
 
 1. 按用户的描述整理 `prompt`，保留原文、风格、构图及画面必须出现的文字。只提交与图片有关的内容。
 2. 调用 `generate_image`，参数示例：`{"prompt":"月光下的蓝色小船，水彩插画"}`。未指定尺寸时省略 `size`。指定时参考状态中的 `size_examples`：OpenAI Images 使用像素尺寸，Gemini 和 OpenRouter 使用宽高比。

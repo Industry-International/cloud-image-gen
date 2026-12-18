@@ -59,9 +59,14 @@ def base_url(value):
             or parsed.username is not None or "?" in value or "#" in value
             or re.search(r"[\s\\\x00-\x1f]", value)):
         raise ImageError("请填 HTTPS 基础地址，不含账号、密钥或查询参数。")
-    if value.endswith(("/images/generations", "/chat/completions", ":generateContent")):
+    if value.endswith(("/images/generations", "/chat/completions", ":generateContent", "/models")):
         raise ImageError("请只填基础地址，例如 https://api.openai.com/v1，程序会自动拼接接口。")
     return value
+
+
+def valid_model_id(value):
+    return (isinstance(value, str) and ".." not in value
+            and re.fullmatch(r"[A-Za-z0-9_.:/@+-]{1,180}", value) is not None)
 
 
 @dataclass(frozen=True)
@@ -77,7 +82,7 @@ class Profile:
         if self.provider not in PROVIDERS:
             raise ImageError("请选择服务商。")
         base_url(self.url)
-        if not re.fullmatch(r"[A-Za-z0-9_.:/@+-]{1,180}", self.model) or ".." in self.model:
+        if not valid_model_id(self.model):
             raise ImageError("请填写有效的模型 ID。")
         if not re.fullmatch(r"[!-~]{1,4096}", self.key):
             raise ImageError("请填写有效的 API Key，不含空格或换行。")
@@ -135,15 +140,20 @@ def _write(active, values):
         temp.unlink(missing_ok=True)
 
 
-def save(profile: Profile):
-    _, values = profiles()
+def resolve_profile(profile: Profile, values):
+    """Reuse a stored key only for the exact same provider and endpoint."""
     profile = replace(profile, url=base_url(profile.url))
     old = values.get(profile.provider)
     if not profile.key and old:
         if old.url != profile.url:
             raise ImageError("接口地址已变化，请重新输入对应的 API Key。")
         profile = replace(profile, key=old.key)
-    values[profile.provider] = profile.validate()
+    return profile.validate()
+
+
+def save(profile: Profile):
+    _, values = profiles()
+    values[profile.provider] = resolve_profile(profile, values)
     _write(profile.provider, values)
 
 
