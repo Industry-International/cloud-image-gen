@@ -213,10 +213,57 @@ class TestIM(unittest.TestCase):
         response = httpx.Response(200, content=PNG)
         from contextlib import nullcontext
         with patch("cloud.socket.getaddrinfo", return_value=[(0, 0, 0, "", ("8.8.8.8", 443))]), \
-             patch("cloud.httpx.stream", return_value=nullcontext(response)) as send:
+             patch("cloud.httpx.Client.stream", return_value=nullcontext(response)) as send:
             self.assertEqual(cloud._extract({"data": [{"url": "https://example.org/x"}]}, self.profile), PNG)
-            self.assertNotIn("headers", send.call_args.kwargs)
-            self.assertFalse(send.call_args.kwargs["follow_redirects"])
+            self.assertEqual(send.call_args.kwargs["headers"], {"Host": "example.org"})
+            self.assertEqual(send.call_args.kwargs["extensions"]["sni_hostname"], "example.org")
+            self.assertEqual(send.call_args.args[1].host, "8.8.8.8")
+
+    def test_proxy_download_and_redirect(self):
+        profile = Profile("openai", "https://api.example.org/v1", "test-image", KEY)
+        hosts = {"api.example.org": "198.18.0.3", "cdn.example.org": "198.19.1.5"}
+
+        def resolve(host, *args, **kwargs):
+            return [(0, 0, 0, "", (hosts[host], 443))]
+
+        def serve(request):
+            self.assertNotIn("authorization", request.headers)
+            self.assertNotIn("cookie", request.headers)
+            host = request.headers["host"]
+            self.assertEqual(request.extensions["sni_hostname"], host)
+            self.assertEqual(request.url.host, hosts[host])
+            if host == "api.example.org":
+                return httpx.Response(302, headers={"Location": "https://cdn.example.org/img?sig=a%2Bb",
+                                                    "Set-Cookie": "test=1; Domain=example.org"})
+            self.assertEqual(request.url.query, b"sig=a%2Bb")
+            return httpx.Response(200, content=PNG)
+
+        client = httpx.Client
+        with patch("cloud.socket.getaddrinfo", side_effect=resolve), \
+             patch("cloud.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(serve), **kw)):
+            doc = {"data": [{"url": "  /images/123  "}]}
+            self.assertEqual(cloud._extract(doc, profile), PNG)
+            hosts["cdn.example.org"] = "192.168.1.2"
+            with self.assertRaisesRegex(ImageError, "内网"):
+                cloud._extract(doc, profile)
+
+    def test_reserved_network_and_bad_dns(self):
+        profile = Profile("openai", "https://api.example.org/v1", "test-image", KEY)
+        fake = [(0, 0, 0, "", ("198.18.0.8", 443))]
+        normal = [(0, 0, 0, "", ("8.8.8.8", 443))]
+        with patch("cloud.httpx.Client.stream") as send:
+            with patch("cloud.socket.getaddrinfo", return_value=fake):
+                for host in ("198.18.0.8", "localhost", "server.local", "127.0.0.1"):
+                    with self.assertRaises(ImageError):
+                        cloud._download("https://" + host + "/x", 30, profile.url)
+            with patch("cloud.socket.getaddrinfo", side_effect=[fake, normal]):
+                with self.assertRaisesRegex(ImageError, "映射网段"):
+                    cloud._download("https://cdn.example.org/img", 30, profile.url)
+            with patch("cloud.socket.getaddrinfo", side_effect=OSError):
+                with self.assertRaisesRegex(ImageError, "解析失败") as error:
+                    cloud._download("https://cdn.example.org/x?sig=private", 30, profile.url)
+                self.assertNotIn("private", str(error.exception))
+            send.assert_not_called()
 
     def test_cli_and_mcp(self):
         # Copy sources so subprocesses write only into this test's temp directory.

@@ -8,7 +8,7 @@ import socket
 import uuid
 from datetime import datetime
 from io import BytesIO
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin
 
 import httpx
 from PIL import Image
@@ -124,26 +124,78 @@ def list_models(p: Profile) -> list[str]:
     return sorted(found, key=lambda name: (not found[name], name.casefold()))
 
 
-def _download(url, timeout):
-    # Use a separate client: never forward provider credentials or cookies to a CDN.
+_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _addresses(host):
+    rows = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return [ipaddress.ip_address(row[4][0]) for row in rows]
+
+
+def _domain(host):
+    # inet_aton also recognises abbreviated, hexadecimal and integer IPv4 literals.
     try:
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        if (parsed.scheme != "https" or not host or parsed.username is not None
-                or parsed.port not in (None, 443) or "\\" in url):
-            raise ValueError
-        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-            raise ValueError
-    except (ValueError, OSError, UnicodeError):
-        raise ImageError("返回的图片链接不是可访问的公网 HTTPS 地址。") from None
+        socket.inet_aton(host)
+        return False
+    except OSError:
+        name = host.lower().rstrip(".")
+        return ("." in name and ":" not in name and not name.endswith(
+            (".localhost", ".local", ".internal", ".lan", ".home.arpa")))
+
+
+def _image_target(url, provider_url):
+    if "\\" in url or any(ord(c) < 32 for c in url):
+        raise ImageError("图片链接格式有误，请检查服务商返回的地址。")
     try:
-        with httpx.stream("GET", url, timeout=timeout, follow_redirects=False) as response:
-            if response.status_code != 200:
-                raise ImageError(f"云端已返回链接，但下载图片失败（HTTP {response.status_code}）。")
-            return _read(response, MAX_IMAGE)
-    except (httpx.HTTPError, httpx.InvalidURL):
-        raise ImageError("云端已返回链接，但下载图片时网络异常。") from None
+        parsed = httpx.URL(url)
+        host = parsed.raw_host.decode("ascii")
+        if parsed.scheme != "https" or not host or parsed.userinfo or parsed.port not in (None, 443):
+            raise ImageError("图片链接需使用 HTTPS 默认端口，且不含登录信息。")
+        addresses = _addresses(host)
+        if not addresses:
+            raise ImageError("图片域名没有解析结果，请检查 DNS 或代理设置。")
+        # A TUN proxy can map public DNS names to synthetic addresses. Require
+        # corroboration from the configured endpoint; never accept a raw fake IP.
+        if any(ip in _FAKE_IP for ip in addresses):
+            api = httpx.URL(provider_url)
+            api_host = api.raw_host.decode("ascii")
+            if (api.scheme != "https" or not _domain(host) or not _domain(api_host)
+                    or not any(ip in _FAKE_IP for ip in _addresses(api_host))):
+                raise ImageError("图片地址落在代理映射网段，请检查图片域名和接口的代理规则。")
+        if any(ip.is_multicast or (not ip.is_global and ip not in _FAKE_IP) for ip in addresses):
+            raise ImageError("图片域名指向内网或保留地址，已停止下载。")
+    except OSError:
+        raise ImageError("图片域名解析失败，请检查 DNS 或代理设置。") from None
+    except (ValueError, httpx.InvalidURL):
+        raise ImageError("图片链接格式有误，请检查服务商返回的地址。") from None
+    return parsed, addresses
+
+
+def _download(url, timeout, provider_url=""):
+    # Pin the checked address while keeping the original hostname for TLS and HTTP.
+    # Each hop gets a fresh client, without API credentials or cookies.
+    for _ in range(4):
+        parsed, addresses = _image_target(url, provider_url)
+        host = parsed.raw_host.decode("ascii")
+        for index, address in enumerate(addresses):
+            try:
+                with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                    with client.stream("GET", parsed.copy_with(host=str(address)),
+                                       headers={"Host": parsed.netloc.decode("ascii")},
+                                       extensions={"sni_hostname": host}) as response:
+                        if response.is_redirect and response.headers.get("location"):
+                            url = urljoin(str(parsed), response.headers["location"])
+                            break
+                        if response.status_code != 200:
+                            raise ImageError(f"云端已返回链接，但下载图片失败（HTTP {response.status_code}）。")
+                        return _read(response, MAX_IMAGE)
+            except httpx.ConnectError:
+                if index + 1 < len(addresses):
+                    continue
+                raise ImageError("图片服务器连接或证书校验失败，请检查网络及代理。") from None
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+                raise ImageError("云端已返回链接，但下载图片时网络异常。") from None
+    raise ImageError("图片链接重定向次数过多，请检查服务商返回的地址。")
 
 
 def _extract(doc, p):
@@ -166,8 +218,14 @@ def _extract(doc, p):
     except (KeyError, TypeError, IndexError, AttributeError):
         raise ImageError("响应里没有图片，请检查模型、接口类型和服务商生成记录。") from None
     if not content and isinstance(url, str):
+        url = url.strip()
         if not url.startswith("data:"):
-            return _download(url, p.timeout)
+            if url.startswith("/"):
+                try:
+                    url = urljoin(p.url, url)
+                except ValueError:
+                    raise ImageError("图片链接格式有误。") from None
+            return _download(url, p.timeout, p.url)
         content = url
     if not isinstance(content, str) or not content:
         raise ImageError("模型未返回图片，请检查提示词与模型是否支持生图。")
