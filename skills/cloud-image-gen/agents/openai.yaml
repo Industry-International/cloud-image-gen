@@ -1,0 +1,4 @@
+interface:
+  display_name: "IM 云端生图"
+  short_description: "用已配置的云端模型生成图片，校验后返回本地文件路径"
+  default_prompt: "用 $cloud-image-gen 画一张薄雾山谷中的小木屋，并返回图片路径。"
